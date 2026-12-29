@@ -95,7 +95,7 @@ export async function getCompilerPath(): Promise<string> {
 	const command =
 		(process.platform === 'win32' ? 'where' : 'which') + ' crystal';
 
-	return (await execAsync(command, process.cwd(), null)).trim();
+	return (await execAsync(command, process.cwd(), null)).trim().split(/\r?\n/)[0];
 }
 
 /**
@@ -115,44 +115,29 @@ export async function getShardsPath(): Promise<string> {
 	const command =
 		(process.platform === 'win32' ? 'where' : 'which') + ' shards';
 
-	return (await execAsync(command, process.cwd(), null)).trim();
+	return (await execAsync(command, process.cwd(), null)).trim().split(/\r?\n/)[0];
 }
 
-/**
- * Gets the first target from a workspace folders `shard.yml` if it exists,
- * otherwise returns a glob of all files in `src/*`.
- *
- * @export
- * @param {WorkspaceFolder} folder
- * @return {*}  {string}
- */
+function configuredMain(folder: WorkspaceFolder): string | undefined {
+	const main = workspace.getConfiguration('crystal-lang', folder.uri).get<string>('main');
+	if (!main) return;
+
+	const dir = folder.uri.fsPath;
+	const resolved = path.resolve(dir, main.replace('${workspaceRoot}', dir));
+	if (resolved.includes('*') || existsSync(resolved)) return resolved;
+}
+
+/** Tasks use the configured main, the first declared target or the source glob. */
 export function getMainFile(folder: WorkspaceFolder): string {
-	const shardFile = getShardFile(folder)
-	if (existsSync(shardFile)) {
-		const io = readFileSync(shardFile, 'utf8')
-		const data = yaml.parse(io)
-
-		if (data.targets !== undefined) {
-			const values = Object.keys(data.targets).map(key => data.targets[key])
-			// NOTE: match first targets
-			if (values.length > 0) {
-				return values[0].main
-			}
-		}
+	const main = configuredMain(folder);
+	if (main) return main;
+	// Keep tasks available while the manifest is partially edited.
+	try {
+		return shardTargets(readShard(folder.uri.fsPath))[0] ?? 'src/*.cr';
+	} catch (err) {
+		crystalOutputChannel.appendLine(`[shard.yml] ${err.message}`);
+		return 'src/*.cr';
 	}
-
-	const defaultMainFile = workspace.getConfiguration('crystal-lang', folder.uri).get<string>('main', 'src/*.cr')
-	return defaultMainFile
-}
-
-/**
- * Gets the `shard.yml` (if it exists) for a given workspace folder.
- *
- * @param {WorkspaceFolder} workspace
- * @return {*}  {string}
- */
-function getShardFile(workspace: WorkspaceFolder): string {
-	return workspace.uri.fsPath + path.sep + 'shard.yml'
 }
 
 /**
@@ -165,12 +150,11 @@ function getShardFile(workspace: WorkspaceFolder): string {
  * @return {*}  {string}
  */
 export function getCursorPath(document: TextDocument, position: Position): string {
+	const prefix = document.lineAt(position.line).text.slice(0, position.character);
+	const column = Array.from(prefix).length + 1;
 	// https://github.com/crystal-lang/crystal/issues/13086
-	// return `${document.fileName}:${position.line + 1}:${position.character + 1}`;
-	const path = `${document.fileName}:${position.line + 1}:${position.character + 1
-		}`;
-	if (/^\w:\\/.test(path)) return path.slice(2);
-	return path;
+	const file = document.fileName.replace(/^\w:(?=\\)/, '');
+	return `${file}:${position.line + 1}:${column}`;
 }
 
 /**
@@ -203,66 +187,45 @@ interface Shard {
 	license?: string;
 }
 
-// Takes in a vscode TextDocument and returns the relevant
-// entrypoint for it in its workspace folder
+function readShard(dir: string): Partial<Shard> | undefined {
+	const file = path.join(dir, 'shard.yml');
+	if (!existsSync(file)) return;
+	// A blank manifest still identifies a shard, just one without targets.
+	return yaml.parse(readFileSync(file, 'utf8')) ?? {};
+}
 
-/**
- * Determines the relevant entrypoint for a Crystal file.
- * If it is a spec, the file itself is returned. If a main file is set
- * in the workspace config, that is returned. If there's a `shard.yml`
- * at the root of the workspace, it then checks targrets using the depedencies tool,
- * otherwise falls back to the first target in the `shard.yml`. If there are no targets,
- * a glob of all the files in `src/*` is returned.
- * Otherwise if there's no `shard.yml`, the file itself is returned.
- *
- * @export
- * @param {TextDocument} document
- * @return {*}  {Promise<string>}
- */
-export async function getShardMainPath(document: TextDocument): Promise<string> {
-	const config = workspace.getConfiguration('crystal-lang');
+function shardTargets(shard?: Partial<Shard>): string[] {
+	return Object.values(shard?.targets ?? {})
+		.map(target => target?.main)
+		.filter(main => typeof main === 'string' && main.length > 0);
+}
+
+/** Choose the Crystal entrypoint for a source file or embedded template. */
+export async function getShardMainPath(document: TextDocument): Promise<string | undefined> {
+	if (document.fileName.endsWith('_spec.cr')) return document.fileName;
+
 	const space = getWorkspaceFolder(document.uri);
 	const dir = space.uri.fsPath;
-	const fp = path.join(dir, 'shard.yml');
+	const main = configuredMain(space);
+	if (main) return main;
 
-	// Specs are their own main files
-	if (document.fileName.endsWith('_spec.cr')) {
-		return document.fileName;
+	const shard = readShard(dir);
+	const targets = shardTargets(shard);
+	if (targets.length && workspace.getConfiguration('crystal-lang').get('dependencies')) {
+		return (await getShardTargetForFile(document, targets)).response;
 	}
 
-	// Use main if provided and it exists
-	if (config.get("main")) {
-		const main = config.get<string>("main").replace("${workspaceRoot}", dir)
-		if (main.includes('*') || existsSync(main)) return main;
+	// With dependency scanning disabled, prefer a target named after the shard.
+	const named = shard?.targets?.[shard.name]?.main;
+	for (const target of typeof named === 'string' && named ? [named, ...targets] : targets) {
+		const file = path.resolve(dir, target);
+		if (existsSync(file)) return file;
 	}
 
-	// Without targets there is nothing to search, so use the fallbacks below
-	if (config.get("dependencies") && getShardYmlTargets(space).length > 0) {
-		const shardTarget = await getShardTargetForFile(document)
-		return shardTarget.response;
-	}
-
-	if (existsSync(fp)) {
-		const shard_yml = readFileSync(fp, 'utf-8')
-		const shard = yaml.parse(shard_yml) as Shard;
-
-		// Use a target with the shard name
-		var main = shard?.targets?.[shard.name]?.main;
-		if (main && existsSync(path.resolve(dir, main))) return path.resolve(dir, main);
-
-		if (shard?.targets) {
-			// Use the first target if it exists
-			main = Object.values(shard.targets)[0]?.main;
-			if (main && existsSync(path.resolve(dir, main))) return path.resolve(dir, main);
-		}
-
-		// Splat all top-level files in source folder,
-		// only if the file is in the /src directory
-		const document_path = document.uri.fsPath;
-		if (document_path.includes(path.join(dir, 'src')) || document_path.includes(path.join(dir, 'lib'))) {
-			return path.join(space.uri.fsPath, "src", "*.cr");
-		}
-	}
+	// A template needs a Crystal host. Never compile it as a standalone program.
+	if (document.fileName.endsWith('.ecr')) return;
+	const root = path.relative(dir, document.uri.fsPath).split(path.sep)[0];
+	if (shard && (root === 'src' || root === 'lib')) return path.join(dir, 'src', '*.cr');
 
 	// https://github.com/crystal-lang/crystal/issues/13086
 	// return document.fileName;
@@ -280,7 +243,7 @@ export async function getShardMainPath(document: TextDocument): Promise<string> 
  */
 export async function getCrystalLibPath(): Promise<string> {
 	const compiler = await getCompilerPath();
-	const libpath = await execAsync(`${compiler} env CRYSTAL_PATH`, process.cwd(), null);
+	const libpath = await execAsync(`${shellEscape(compiler)} env CRYSTAL_PATH`, process.cwd(), null);
 
 	return libpath.replace(/^lib[:;]|(?:\r)?\n/g, '');
 }
@@ -298,16 +261,19 @@ export function getMainForShard(
 	name: string
 ): string | undefined {
 	const dir = getWorkspaceFolder(document.uri).uri.fsPath;
-	const fp = path.join(dir, 'lib', name, 'shard.yml');
-	crystalOutputChannel.appendLine(fp);
-	if (!existsSync(fp)) return;
+	const [pkg, ...rest] = name.split('/');
+	const root = path.join(dir, 'lib', pkg);
+	const source = path.join(root, 'src', name + '.cr');
+	if (existsSync(source)) return source;
 
-	const shard = yaml.parse(fp) as Shard;
-	const main = shard.targets?.[shard.name]?.main;
-	if (main) return path.resolve(dir, main);
+	if (rest.length) {
+		const nested = path.join(root, 'src', rest.join('/') + '.cr');
+		return existsSync(nested) ? nested : undefined;
+	}
 
-	const mp = path.join(dir, 'lib', name, 'src', name + '.cr');
-	if (existsSync(mp)) return mp;
+	const shard = readShard(root);
+	const main = shard?.targets?.[shard.name]?.main;
+	if (typeof main === 'string' && main && existsSync(path.resolve(root, main))) return path.resolve(root, main);
 }
 
 /**
@@ -342,118 +308,84 @@ export async function getCrystalVersion(): Promise<SemVer> {
 	}
 }
 
-export const diagnosticCollection = languages.createDiagnosticCollection("crystal")
+export const diagnosticCollection = languages.createDiagnosticCollection('crystal');
 
-/**
- *  Interface for how errors are returned by the Crystal compiler.
- *
- * @interface ErrorResponse
- */
+// Crystal counts code points. VS Code uses offsets in UTF-16 code units.
+export function editorColumn(uri: Uri, line: number, column: number): number {
+	const document = workspace.textDocuments?.find(d => d.uri.fsPath === uri.fsPath);
+	if (!document || line >= document.lineCount) return column;
+	const text = document.lineAt(line).text;
+	return Array.from(text).slice(0, column).join('').length;
+}
+
 interface ErrorResponse {
-	file: string
-	line: number | null
-	column: number | null
-	size: number | null
-	message: string
+	file: string;
+	line: number;
+	column: number;
+	size: number;
+	message: string;
 }
 
-/**
- * Searches the response for JSON formatted errors. If the response is not JSON, calls
- * `findProblemsRaw` on the response.
- *
- * @export
- * @param {string} response output of Crystal compiler & tools
- * @param {Uri} uri the file these errors correspond to
- * @return {*}  {Promise<void>}
- */
-export async function findProblems(response: string, uri: Uri): Promise<void> {
-	const space = getWorkspaceFolder(uri);
+// A build may report errors in required files, including files shared by other targets.
+const problemsByTarget = new Map<string, Map<string, Diagnostic[]>>();
 
-	let diagnostics = []
-	var parsedResponses: ErrorResponse[];
-	try {
-		parsedResponses = JSON.parse(response)
-	} catch {
-		return await findProblemsRaw(response, uri)
-	}
+function publishProblems(target: string, next: Map<string, Diagnostic[]>) {
+	const previous = problemsByTarget.get(target);
+	if (next.size) problemsByTarget.set(target, next);
+	else problemsByTarget.delete(target);
 
-	if (!JSON.parse(response).status) {
-		for (let resp of parsedResponses) {
-			if (resp.line == null)
-				resp.line = 1
-			if (resp.column == null)
-				resp.column = 1
-			if (resp.size == null)
-				resp.size = 0
-			const range = new Range(resp.line - 1, resp.column - 1, resp.line - 1, (resp.column + resp.size) - 1)
-			const diagnostic = new Diagnostic(range, resp.message, DiagnosticSeverity.Error)
-			var diag_uri = Uri.file(resp.file)
-			if (!path.isAbsolute(resp.file)) {
-				diag_uri = Uri.file(path.resolve(space.uri.fsPath, resp.file))
-			}
-
-			diagnostics.push([diag_uri, [diagnostic]])
+	const files = new Set([...(previous?.keys() ?? []), ...next.keys()]);
+	for (const file of files) {
+		const diagnostics: Diagnostic[] = [];
+		for (const problems of problemsByTarget.values()) {
+			diagnostics.push(...(problems.get(file) ?? []));
 		}
-	}
-
-
-	if (diagnostics.length == 0) {
-		diagnosticCollection.clear()
-	} else {
-		diagnosticCollection.set(diagnostics)
+		const uri = Uri.file(file);
+		if (diagnostics.length) diagnosticCollection.set(uri, diagnostics);
+		else diagnosticCollection.delete(uri);
 	}
 }
 
-/**
- * Searches the rersponse for raw syntax errors.
- *
- * @export
- * @param {string} response output of the Crystal compiler * tools
- * @param {Uri} uri the file these errors correspond to
- * @return {*}  {Promise<void>}
- */
-export async function findProblemsRaw(response: string, uri: Uri): Promise<void> {
+export function clearProblems(target: string) {
+	publishProblems(target, new Map());
+}
+
+export function findProblems(response: string, uri: Uri, target = uri.fsPath) {
 	if (!response) return;
-
-	const space = getWorkspaceFolder(uri);
-	const responseData = response.match(/(?:.*)in '?(.*):(\d+):(\d+)'?:?([^]*)$/mi)
-
-	let parsedLine = 0
+	let errors: ErrorResponse[];
 	try {
-		parsedLine = parseInt(responseData[1])
+		errors = JSON.parse(response);
 	} catch {
-		diagnosticCollection.delete(uri)
+		const diagnostic = parseSyntaxError(response, uri);
+		if (diagnostic) publishProblems(target, new Map([[uri.fsPath, [diagnostic]]]));
 		return;
 	}
+	if (!Array.isArray(errors)) return;
 
-	let diagnostics = []
-	if (parsedLine != 0) {
-		const resp: ErrorResponse = {
-			file: (uri && uri.fsPath) || responseData[1],
-			line: parseInt(responseData[2]),
-			column: parseInt(responseData[3]),
-			size: null,
-			message: responseData[4].trim()
-		}
-
-		const range = new Range(resp.line - 1, resp.column - 1, resp.line - 1, resp.column - 1)
-		const diagnostic = new Diagnostic(range, resp.message, DiagnosticSeverity.Error)
-		var diag_uri = Uri.file(resp.file)
-		if (!path.isAbsolute(resp.file)) {
-			diag_uri = Uri.file(path.resolve(space.uri.fsPath, resp.file))
-		}
-
-		diagnostics.push([diag_uri, [diagnostic]])
+	const root = getWorkspaceFolder(uri).uri.fsPath;
+	const problems = new Map<string, Diagnostic[]>();
+	for (const error of errors) {
+		if (!error?.message) continue;
+		const file = error.file ? path.resolve(root, error.file) : uri.fsPath;
+		const location = Uri.file(file);
+		const line = Math.max(0, (error.line ?? 1) - 1);
+		const start = Math.max(0, (error.column ?? 1) - 1);
+		const end = start + (error.size ?? 0);
+		const range = new Range(line, editorColumn(location, line, start), line, editorColumn(location, line, end));
+		const diagnostics = problems.get(file) ?? [];
+		diagnostics.push(new Diagnostic(range, error.message, DiagnosticSeverity.Error));
+		problems.set(file, diagnostics);
 	}
-
-	if (diagnostics.length == 0) {
-		diagnosticCollection.clear()
-	} else {
-		diagnosticCollection.set(diagnostics)
-	}
+	publishProblems(target, problems);
 }
 
-//
+export function parseSyntaxError(response: string, uri: Uri): Diagnostic | undefined {
+	const match = response.match(/\bin '?.+?:(\d+):(\d+)'?:?\s*([\s\S]+)/i);
+	if (!match) return;
+	const line = Math.max(0, Number(match[1]) - 1);
+	const column = editorColumn(uri, line, Math.max(0, Number(match[2]) - 1));
+	return new Diagnostic(new Range(line, column, line, column), match[3].trim(), DiagnosticSeverity.Error);
+}
 
 /**
  * Escape characters for passing to `exec`. Does not escape '*' as it's needed for some shard mainfiles.
@@ -471,23 +403,20 @@ export function shellEscape(arg: string): string {
 	return arg
 }
 
-/**
- * Escape the main file for passing to `exec`. It can be a glob like `src/*.cr`, which `sh` expands.
- * On Windows neither `cmd.exe` nor the compiler does, so it's replaced with the files it matches.
- *
- * @export
- * @param {string} main
- * @return {*}  {string}
- */
+/** Expand the source glob for tasks and platforms without shell globbing. */
+export function expandMain(main: string, cwd = process.cwd()): string[] {
+	if (path.basename(main) !== '*.cr') return [main];
+	const dir = path.dirname(main);
+	const absolute = path.resolve(cwd, dir);
+	if (!existsSync(absolute)) return [main];
+
+	const files = readdirSync(absolute).filter(file => file.endsWith('.cr') && !file.startsWith('.'));
+	return files.length ? files.map(file => path.join(dir, file)) : [main];
+}
+
 export function shellEscapeMain(main: string): string {
-	const dir = path.dirname(main)
-
-	if (process.platform === 'win32' && path.basename(main) === '*.cr' && existsSync(dir)) {
-		const files = readdirSync(dir).filter(file => file.endsWith('.cr') && !file.startsWith('.'))
-		if (files.length > 0) return files.map(file => shellEscape(path.join(dir, file))).join(' ')
-	}
-
-	return shellEscape(main)
+	if (process.platform === 'win32') return expandMain(main).map(shellEscape).join(' ');
+	return shellEscape(main);
 }
 
 // Handle if the current file isn't in a workspace
@@ -513,78 +442,39 @@ export function getWorkspaceFolder(uri: Uri): WorkspaceFolder {
 	}
 }
 
-/**
- * Uses `crystal tool dependencies` to find which target in the `shard.yml` corresponds to
- * the given file (if one exists).
- *
- * @export
- * @param {TextDocument} document
- * @return {*}  {Promise<string>}
- */
-export async function getShardTargetForFile(document: TextDocument): Promise<{ response, error }> {
-	const compiler = await getCompilerPath();
+/** Find a target that directly or transitively requires this file. */
+export async function getShardTargetForFile(
+	document: TextDocument,
+	targets?: string[]
+): Promise<{ response: string | undefined, error: unknown }> {
 	const space = getWorkspaceFolder(document.uri);
-	const targets = getShardYmlTargets(space);
+	const dir = space.uri.fsPath;
+	const files = (targets ?? shardTargets(readShard(dir)))
+		.map(target => path.resolve(dir, target))
+		.filter(existsSync);
+
+	// A main file isn't in its own dependencies. Check all direct matches first.
+	if (files.includes(document.uri.fsPath)) {
+		return { response: document.uri.fsPath, error: undefined };
+	}
+	if (!files.length) return { response: undefined, error: true };
+
+	const compiler = await getCompilerPath();
 	const config = workspace.getConfiguration('crystal-lang');
-
-	if (!targets) return;
-
-	for (const target of targets) {
-		const targetPath = path.resolve(space.uri.fsPath, target)
-		if (!existsSync(targetPath)) continue;
-
-		// The main file itself won't appear in the dependency list,
-		// so check if the current document IS the target
-		if (targetPath == document.uri.fsPath) {
-			return { response: targetPath, error: undefined };
-		}
-
-		const cmd = `${shellEscape(compiler)} tool dependencies ${shellEscape(targetPath)} -f flat --no-color ${config.get<string>("flags")}`
-		crystalOutputChannel.appendLine(`[Dependencies] ${space.name} $ ${cmd}`)
-		const targetDocument = await workspace.openTextDocument(Uri.parse(targetPath))
-
-		const result = await execAsync(cmd, space.uri.fsPath, null)
-			.then((resp) => {
-				return { response: resp, error: undefined };
-			})
-			.catch((err) => {
-				spawnProblemsTool(targetDocument, target);
-				crystalOutputChannel.appendLine(`[Dependencies] error: ${err.stderr}`);
-				return { response: undefined, error: err };
-			})
-
-		if (result.error) return { response: undefined, error: result.error };
-		if (!result) continue;
-		const dependencies = result.response.split(/\r?\n/)
-
-		for (const line of dependencies) {
-			if (path.resolve(space.uri.fsPath, line.trim()) == document.uri.fsPath) {
-				return { response: path.resolve(space.uri.fsPath, target), error: undefined };
+	for (const file of files) {
+		const cmd = `${shellEscape(compiler)} tool dependencies ${shellEscape(file)} -f flat --no-color ${config.get<string>('flags')}`;
+		crystalOutputChannel.appendLine(`[Dependencies] ${space.name} $ ${cmd}`);
+		try {
+			const dependencies = await execAsync(cmd, dir, null);
+			if (dependencies.split(/\r?\n/).some(line => path.resolve(dir, line.trim()) === document.uri.fsPath)) {
+				return { response: file, error: undefined };
 			}
+		} catch (err) {
+			// A broken target shouldn't prevent checking other targets.
+			crystalOutputChannel.appendLine(`[Dependencies] error: ${err.stderr}`);
+			if (config.get('problems')) await spawnProblemsTool(document, file);
 		}
 	}
 
 	return { response: undefined, error: true };
-}
-
-/**
- * Gets the paths to each target in the `shard.yml` of a workspace.
- *
- * @param {WorkspaceFolder} space
- * @return {*}  {string[]}
- */
-function getShardYmlTargets(space: WorkspaceFolder): string[] {
-	const shardFile = getShardFile(space)
-
-	if (existsSync(shardFile)) {
-		const io = readFileSync(shardFile, 'utf8')
-		const data = yaml.parse(io)
-
-		if (data?.targets) {
-			const values = Object.keys(data.targets).map(key => data.targets[key])
-			return values.map(v => v?.main).filter(main => main)
-		}
-	}
-
-	return []
 }

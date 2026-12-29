@@ -1,12 +1,11 @@
-import { ExtensionContext, Task, TaskDefinition, ShellExecution, ShellExecutionOptions, TextDocument, WorkspaceFolder, WorkspaceFoldersChangeEvent, TaskGroup, TaskPresentationOptions, TaskRevealKind, Disposable, Uri, workspace, TaskProvider, tasks, TaskPanelKind } from "vscode"
-import { getCompilerPath, getMainFile, getShardsPath, getWorkspaceFolder } from "./tools"
-import * as path from "path"
+import { ExtensionContext, Task, TaskDefinition, ProcessExecution, TextDocument, WorkspaceFolder, WorkspaceFoldersChangeEvent, TaskGroup, TaskPresentationOptions, TaskRevealKind, Disposable, Uri, workspace, TaskProvider, tasks, TaskPanelKind } from "vscode"
+import { expandMain, getCompilerPath, getMainFile, getShardsPath, getWorkspaceFolder } from "./tools"
 
 // Copy from https://github.com/rust-lang/rls-vscode/blob/master/src/tasks.ts
 export function registerTasks(context: ExtensionContext): void {
-  workspace.onDidOpenTextDocument((doc) => DidOpenTextDocument(doc, context))
+  context.subscriptions.push(workspace.onDidOpenTextDocument(doc => DidOpenTextDocument(doc, context)))
   workspace.textDocuments.forEach((doc) => DidOpenTextDocument(doc, context))
-  workspace.onDidChangeWorkspaceFolders((e) => didChangeWorkspaceFolders(e, context));
+  context.subscriptions.push(workspace.onDidChangeWorkspaceFolders(e => didChangeWorkspaceFolders(e, context)))
 }
 
 export function DidOpenTextDocument(document: TextDocument, context: ExtensionContext): void {
@@ -32,8 +31,8 @@ export function getOuterMostWorkspaceFolder(folder: WorkspaceFolder): WorkspaceF
   const sorted = sortedWorkspaceFolders();
   for (const element of sorted) {
     let uri = folder.uri.toString();
-    if (uri.charAt(uri.length - 1) !== path.sep) {
-      uri = uri + path.sep;
+    if (uri.charAt(uri.length - 1) !== '/') {
+      uri = uri + '/';
     }
     if (uri.startsWith(element)) {
       return getWorkspaceFolder(Uri.parse(element)) || folder;
@@ -50,8 +49,8 @@ export function sortedWorkspaceFolders(): string[] {
   if (!_sortedWorkspaceFolders && workspace.workspaceFolders) {
     _sortedWorkspaceFolders = workspace.workspaceFolders.map(folder => {
       let result = folder.uri.toString();
-      if (result.charAt(result.length - 1) !== path.sep) {
-        result = result + path.sep;
+      if (result.charAt(result.length - 1) !== '/') {
+        result = result + '/';
       }
       return result;
     }).sort(
@@ -66,8 +65,6 @@ export function sortedWorkspaceFolders(): string[] {
 export function didChangeWorkspaceFolders(e: WorkspaceFoldersChangeEvent, context: ExtensionContext): void {
   _sortedWorkspaceFolders = undefined;
 
-  // If a VSCode workspace has been added, check to see if it is part of an existing one, and
-  // if not, and it is a Rust project (i.e., has a Cargo.toml), then create a new client.
   for (let folder of e.added) {
     folder = getOuterMostWorkspaceFolder(folder);
     if (workspaces.has(folder.uri.toString())) {
@@ -103,6 +100,7 @@ class CrystalTaskClient {
   async start(context: ExtensionContext) {
     this.disposables.push(this.registerTaskProvider(TaskType.Crystal))
     this.disposables.push(this.registerTaskProvider(TaskType.Shards))
+    context.subscriptions.push(...this.disposables)
   }
 
   async stop() {
@@ -153,34 +151,20 @@ interface TaskConfigItem {
 
 async function getCrystalTasks(taskType: TaskType, target: WorkspaceFolder): Promise<Task[]> {
   const taskList = createCrystalTaskConfigItem(taskType, target)
-  const list = await Promise.all(taskList.map(async (def) => {
-    const task: Task = await createCrystalTask(def, target)
-    return task
-  }))
-
-  return list
+  const taskBin = taskType === TaskType.Crystal ? await getCompilerPath() : await getShardsPath()
+  return taskList.map(def => createCrystalTask(def, target, taskBin))
 }
 
-async function createCrystalTask({ definition, group, presentationOptions, problemMatcher }: TaskConfigItem, target: WorkspaceFolder): Promise<Task> {
-  let taskBin = await getCompilerPath()
-  let taskArgs: Array<string> = (definition.args !== undefined) ? definition.args : []
-  if (definition.file !== undefined) {
-    taskArgs.push(definition.file)
-  }
+function createCrystalTask({ definition, group, presentationOptions, problemMatcher }: TaskConfigItem, target: WorkspaceFolder, taskBin: string): Task {
+  const crystal = definition.type === 'crystal'
+  const source = crystal ? 'Crystal' : 'Shards'
+  const cwd = target.uri.fsPath
+  const args = [...definition.command.split(' '), ...(definition.args ?? [])]
+  if (definition.file) args.push(...expandMain(definition.file, cwd))
 
-  let source = 'Crystal'
-  if (definition.type !== 'crystal') {
-    taskBin = await getShardsPath()
-    source = 'Shards'
-  }
-
-  const execCmd = `${taskBin} ${definition.command} ${taskArgs}`
-  const execOption: ShellExecutionOptions = {
-    cwd: target.uri.fsPath
-  }
-  const exec = new ShellExecution(execCmd, execOption)
+  const exec = new ProcessExecution(taskBin, args, { cwd })
   let label = definition.label
-  if (definition.type == 'crystal' && definition.file !== undefined) {
+  if (crystal && definition.file !== undefined) {
     label = `${label} - ${definition.file}`
   }
 
@@ -253,7 +237,7 @@ function createCrystalTaskConfigItem(taskType: TaskType, target: WorkspaceFolder
     reveal: TaskRevealKind.Always,
     panel: TaskPanelKind.Dedicated,
   }
-  const mainFile = getMainFile(target)
+  const mainFile = taskType === TaskType.Crystal ? getMainFile(target) : undefined
   const tasks = CRYSTAL_TASKS.filter((task) => task.type === taskType).map((opt) => {
     const def: CrystalTaskDefinition = {
       label: opt.command,
@@ -269,7 +253,7 @@ function createCrystalTaskConfigItem(taskType: TaskType, target: WorkspaceFolder
     const task = {
       definition: def,
       problemMatcher,
-      group: def.group,
+      group: opt.group,
       presentationOptions
     }
 

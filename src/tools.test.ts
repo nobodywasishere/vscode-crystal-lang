@@ -269,24 +269,26 @@ targets:
 });
 
 describe('getShardMainPath', () => {
-	const workspacePath = '/home/user/myproject';
+	const workspacePath = path.resolve('/home/user/myproject');
 	const file = (name: string) => path.join(workspacePath, name);
 	const document = (name: string) => ({ uri: { fsPath: file(name) }, fileName: file(name) }) as any;
 
 	let shardYml: string | undefined;
 	let dependencies: string;
+	let config: Record<string, any>;
 
 	beforeEach(() => {
 		vi.clearAllMocks();
 		shardYml = undefined;
 		dependencies = '';
+		config = { flags: '', dependencies: true };
 
 		vi.mocked(workspace.getWorkspaceFolder).mockReturnValue({
 			name: 'myproject', uri: { fsPath: workspacePath }, index: 0
 		} as any);
 		vi.mocked(workspace.getConfiguration).mockReturnValue({
-			get: (key: string) => ({ flags: '', dependencies: true })[key],
-			has: () => false,
+			get: (key: string) => config[key],
+			has: (key: string) => key in config,
 		} as any);
 
 		vi.mocked(existsSync).mockImplementation((p: any) => !p.endsWith('shard.yml') || shardYml !== undefined);
@@ -322,6 +324,126 @@ describe('getShardMainPath', () => {
 		shardYml = 'name: myproject\ntargets:\n  myproject:\n    main: src/main.cr\n';
 		dependencies = 'src/helper.cr\n';
 		expect(await tools.getShardMainPath(document('src/unrelated.cr'))).toBeUndefined();
+	});
+
+	it.each(['page.ecr', 'src/page.ecr', 'lib/other/src/view.ecr'])('never uses %s as a standalone program', async name => {
+		expect(await tools.getShardMainPath(document(name))).toBeUndefined();
+		shardYml = 'name: myproject\n';
+		expect(await tools.getShardMainPath(document(name))).toBeUndefined();
+	});
+
+	it('retains a Crystal host for an embedded template', async () => {
+		shardYml = 'targets:\n  app:\n    main: src/app.cr\n';
+		dependencies = 'views/page.ecr\r\n';
+		expect(await tools.getShardMainPath(document('views/page.ecr'))).toBe(file('src/app.cr'));
+	});
+
+	it.each(['library', 'src-old'])('does not treat %s as a source directory', async directory => {
+		shardYml = 'name: myproject\n';
+		const script = document(directory + '/example.cr');
+		expect(await tools.getShardMainPath(script)).toBe(script.fileName);
+	});
+
+	it.each(['src/app.cr', '${workspaceRoot}/src/app.cr'])('resolves %s from the workspace, except for specs', async main => {
+		config.main = main;
+		expect(await tools.getShardMainPath(document('helper.cr'))).toBe(file('src/app.cr'));
+		expect(await tools.getShardMainPath(document('page.ecr'))).toBe(file('src/app.cr'));
+		expect(await tools.getShardMainPath(document('spec/app_spec.cr'))).toBe(file('spec/app_spec.cr'));
+	});
+
+	const twoTargets = 'name: app\ntargets:\n  broken:\n    main: broken.cr\n  app:\n    main: app.cr\n';
+
+	it('checks every direct target before running any dependency commands', async () => {
+		shardYml = twoTargets;
+		const exec = vi.fn(execMockImpl);
+		execMockImpl = exec;
+		expect(await tools.getShardMainPath(document('app.cr'))).toBe(file('app.cr'));
+		expect(exec).not.toHaveBeenCalled();
+	});
+
+	it('scans later targets after a failure without opening documents or discarding flags', async () => {
+		shardYml = twoTargets;
+		config.flags = '-Dfeature';
+		const commands: string[] = [];
+		execMockImpl = (cmd, opts, cb) => {
+			if (cmd.includes('tool dependencies')) {
+				commands.push(cmd);
+				if (cmd.includes('broken.cr')) return cb(new Error('missing require'), '', 'error');
+				return cb(null, 'src/helper.cr\r\n', '');
+			}
+			cb(null, '/usr/bin/crystal\n', '');
+		};
+		expect(await tools.getShardMainPath(document('src/helper.cr'))).toBe(file('app.cr'));
+		expect(commands).toHaveLength(2);
+		expect(commands.every(cmd => cmd.endsWith('-Dfeature'))).toBe(true);
+		expect(workspace.openTextDocument).not.toHaveBeenCalled();
+	});
+
+	it('prefers the shard name over the first target when scanning is disabled', async () => {
+		shardYml = twoTargets;
+		config.dependencies = false;
+		expect(await tools.getShardMainPath(document('helper.cr'))).toBe(file('app.cr'));
+	});
+
+	it('resolves a dependency target relative to its own manifest', () => {
+		const manifest = file('lib/demo/shard.yml');
+		const target = file('lib/demo/src/entry.cr');
+		vi.mocked(existsSync).mockImplementation(p => p === manifest || p === target);
+		shardYml = 'name: demo\ntargets:\n  demo:\n    main: src/entry.cr\n';
+		expect(tools.getMainForShard(document('app.cr'), 'demo')).toBe(target);
+		expect(readFileSync).toHaveBeenCalledWith(manifest, 'utf8');
+	});
+
+	it('resolves conventional shard sources and subpaths', () => {
+		const doc = document('app.cr');
+		expect(tools.getMainForShard(doc, 'demo')).toBe(file('lib/demo/src/demo.cr'));
+		expect(tools.getMainForShard(doc, 'demo/json')).toBe(file('lib/demo/src/demo/json.cr'));
+	});
+
+	it('uses the file parent outside a workspace', () => {
+		vi.mocked(workspace.getWorkspaceFolder).mockReturnValue(undefined);
+		expect(tools.getWorkspaceFolder(document('scripts/app.cr').uri).uri.fsPath).toBe(file('scripts'));
+	});
+
+	it('quotes a compiler path containing spaces for version and stdlib discovery', async () => {
+		config.compiler = file('my tools/crystal');
+		const commands: string[] = [];
+		execMockImpl = (cmd, _opts, cb) => {
+			commands.push(cmd);
+			cb(null, cmd.endsWith('--version') ? 'Crystal 1.22.3 [abc]' : 'lib:/opt/src\r\n', '');
+		};
+		expect(await tools.getCrystalVersion()).toEqual({ major: 1, minor: 22, patch: 3 });
+		expect(await tools.getCrystalLibPath()).toBe('/opt/src');
+		const exe = tools.shellEscape(config.compiler);
+		expect(commands).toEqual([exe + ' --version', exe + ' env CRYSTAL_PATH']);
+	});
+
+	it('selects the first executable when Windows reports multiple matches', async () => {
+		const platform = process.platform;
+		try {
+			Object.defineProperty(process, 'platform', { value: 'win32' });
+			execMockImpl = (cmd, _opts, cb) => {
+				const name = cmd.replace(/^where /, '');
+				cb(null, `C:\\Tools\\${name}.exe\r\nD:\\${name}.exe\r\n`, '');
+			};
+			expect(await tools.getCompilerPath()).toBe('C:\\Tools\\crystal.exe');
+			expect(await tools.getShardsPath()).toBe('C:\\Tools\\shards.exe');
+		} finally {
+			Object.defineProperty(process, 'platform', { value: platform });
+		}
+	});
+
+	it('passes the GC setting only to the compiler process', async () => {
+		const before = process.env.GC_DONT_GC;
+		config['disable-gc'] = true;
+		let env: NodeJS.ProcessEnv;
+		execMockImpl = (_cmd, opts, cb) => {
+			env = opts.env;
+			cb(null, '', '');
+		};
+		await tools.execAsync('crystal', workspacePath, null);
+		expect(env.GC_DONT_GC).toBe('1');
+		expect(process.env.GC_DONT_GC).toBe(before);
 	});
 });
 

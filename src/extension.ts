@@ -82,7 +82,7 @@ export async function activate(context: ExtensionContext): Promise<void> {
 		registerTasks(context);
 		if (config["hover"]) registerHover(selector, context);
 		if (config["definitions"]) registerDefinitions(selector, context);
-		if (config["problems"]) registerProblems();
+		if (config["problems"]) registerProblems(context);
 
 		crystalOutputChannel.appendLine('[Crystal] extension loaded');
 	}
