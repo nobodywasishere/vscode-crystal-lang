@@ -32,6 +32,8 @@
 	},
 	"main": "./out/main.js",
 	"activationEvents": [
+		"onLanguage:crystal",
+		"onLanguage:ecr",
 		"workspaceContains:*/shard.yml",
 		"workspaceContains:*/shard.override.yml"
 	],
@@ -230,6 +232,7 @@
 			"editor/context": [
 				{
 					"command": "crystal-lang.showMacroExpansion",
+					"when": "editorLangId == crystal && resourceScheme == file",
 					"group": "z_commands"
 				}
 			]
@@ -261,8 +264,11 @@
 		"esbuild": "^0.28.1",
 		"minimist": ">=1.2.2",
 		"prettier": "^2.8.4",
-		"typescript": "^4.0.3",
-		"vitest": "^4.1.12"
+		"typescript": "^5.9.3",
+		"vitest": "^4.1.12",
+		"vscode-oniguruma": "^2.0.1",
+		"vscode-snippet-parser": "^0.0.5",
+		"vscode-textmate": "^9.4.1"
 	},
 	"prettier": {
 		"arrowParens": "avoid",

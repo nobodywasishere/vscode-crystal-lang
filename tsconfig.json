@@ -1,14 +1,14 @@
 {
     "compilerOptions": {
-        "module": "commonjs",
+        "module": "preserve",
+        "moduleResolution": "bundler",
+        "noEmit": true,
         "target": "es6",
-        "outDir": "out",
         "lib": [
-            "es6"
+            "es6",
+            "dom"
         ],
-        "sourceMap": true,
-        "rootDir": ".",
-        "incremental": true
+        "rootDir": "."
     },
     "exclude": [
         "node_modules",
