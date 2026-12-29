@@ -93,6 +93,18 @@ See [Changelog](https://github.com/crystal-lang-tools/vscode-crystal-lang/blob/m
 4. Push to the branch `git push origin my-new-feature`
 5. Create a new Pull Request
 
+## Testing
+
+Use Node.js 22.12 or newer and run `npm ci`, `npm run test-compile` and
+`npm test`. The unit tests run without VS Code or Crystal. Use
+`npm run package` to build the VSIX.
+
+To exercise the built-in providers with the real compiler, put Crystal and
+Shards on your PATH and unset `CRYSTAL_LSP_PATH`. Select **Launch Tests**
+in VS Code's Run and Debug view. This opens `test/fixtures` in a separate
+extension host. The fixture disables automatic builds so the hover test
+can use the compiler immediately.
+
 ## Contributors
 
 - [@faustinoaq](https://github.com/faustinoaq) Faustino - creator

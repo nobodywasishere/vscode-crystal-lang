@@ -4,17 +4,14 @@
 	"version": "2.0.0",
 	"tasks": [
 		{
-			"label": "tsc: build",
+			"label": "build extension",
 			"type": "shell",
-			"isBackground": true,
 			"command": "npm",
 			"args": [
 				"run",
 				"esbuild"
 			],
-			"problemMatcher": [
-				"$tsc-watch"
-			]
+			"problemMatcher": []
 		}
 	]
 }

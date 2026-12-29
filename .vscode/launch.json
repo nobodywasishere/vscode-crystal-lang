@@ -14,7 +14,7 @@
             "outFiles": [
                 "${workspaceRoot}/out/main.js"
             ],
-            "preLaunchTask": "tsc: build"
+            "preLaunchTask": "build extension"
         },
         {
             "name": "Launch Tests",
@@ -23,13 +23,15 @@
             "runtimeExecutable": "${execPath}",
             "args": [
                 "--extensionDevelopmentPath=${workspaceRoot}",
-                "--extensionTestsPath=${workspaceRoot}/out/test"
+                "--extensionTestsPath=${workspaceRoot}/test/index.js",
+                "--disable-extensions",
+                "${workspaceRoot}/test/fixtures"
             ],
             "sourceMaps": true,
             "outFiles": [
                 "${workspaceRoot}/out/main.js"
             ],
-            "preLaunchTask": "tsc: build"
+            "preLaunchTask": "build extension"
         }
     ]
 }
