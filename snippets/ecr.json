@@ -103,8 +103,7 @@
 	"case": {
 		"prefix": "case",
 		"body": [
-			"<% case ${1:exp} %>",
-			"<% when ${2:value} %>",
+			"<% case ${1:exp} %><% when ${2:value} %>",
 			"<%= \t$0 %>",
 			"<% end %>"
 		],

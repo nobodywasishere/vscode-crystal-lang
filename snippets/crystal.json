@@ -254,7 +254,7 @@
 		"body": [
 			"if ${1:foo}",
 			"  $0",
-			"elsif ",
+			"elsif ${2:bar}",
 			"  ",
 			"end"
 		],
@@ -265,7 +265,7 @@
 		"body": [
 			"if ${1:foo}",
 			"  $0",
-			"elsif ",
+			"elsif ${2:bar}",
 			"  ",
 			"else",
 			"  ",
@@ -321,7 +321,7 @@
 	"inline block": {
 		"prefix": "{",
 		"body": [
-			"{ ${1:|${2:variable}| $0 }"
+			"{ ${1:|${2:variable}|} $0 }"
 		],
 		"description": "Create an inline block"
 	},

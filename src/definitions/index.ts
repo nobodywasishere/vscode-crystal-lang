@@ -47,7 +47,6 @@ export const KEYWORDS = [
 	'as?',
 	'typeof',
 	'for',
-	'in',
 	'with',
 	'self',
 	'super',

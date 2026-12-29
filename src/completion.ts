@@ -10,7 +10,6 @@ import {
 	languages,
 	Position,
 	Range,
-	SymbolKind,
 	TextDocument,
 } from 'vscode';
 import globals from './definitions/globals';
@@ -31,14 +30,14 @@ class CrystalCompletionItemProvider implements CompletionItemProvider {
 		this.completions = [];
 
 		const line = document.lineAt(position.line);
-		if (!line || /^[ ]*#[ ]*(?!{).+/.test(line.text)) return [];
+		if (!line || /^\s*#(?!\{)/.test(line.text)) return [];
 
 		// TODO: These should be added where types or classes are appropriate
 		if (context.triggerCharacter == " ") {
-			this.push(COMPLETION_KEYWORDS, SymbolKind.Key);
-			this.push(globals.CLASSES, SymbolKind.Class);
-			this.push(globals.MODULES, SymbolKind.Module);
-			this.push(globals.STRUCTS, SymbolKind.Struct);
+			this.push(COMPLETION_KEYWORDS, CompletionItemKind.Keyword);
+			this.push(globals.CLASSES, CompletionItemKind.Class);
+			this.push(globals.MODULES, CompletionItemKind.Module);
+			this.push(globals.STRUCTS, CompletionItemKind.Struct);
 		}
 
 		const column = new Position(
@@ -52,7 +51,7 @@ class CrystalCompletionItemProvider implements CompletionItemProvider {
 		// TODO: check symbols
 
 		if (range) {
-			let text = document.getText(
+			const text = document.getText(
 				new Range(
 					range.start.line,
 					range.start.character,
@@ -62,59 +61,25 @@ class CrystalCompletionItemProvider implements CompletionItemProvider {
 			);
 
 			if (text.endsWith('.')) {
-				this.push(methods.PSEUDO, SymbolKind.Method);
-				let isStatic = false;
-			} else {
-				let text = document.getText(
-					new Range(
-						range.start.line,
-						range.start.character,
-						range.end.line,
-						range.end.character + 2
-					)
-				);
-				// TODO: handle ::
+				this.push(methods.PSEUDO, CompletionItemKind.Method);
 			}
 		} else {
-			this.push(methods.TOP_LEVEL, SymbolKind.Method);
+			this.push(methods.TOP_LEVEL, CompletionItemKind.Method);
 		}
 
 		return this.completions;
 	}
 
-	private push(data: string[][], kind: SymbolKind): void {
+	private push(data: string[][], kind: CompletionItemKind): void {
 		data.forEach(d => this.create(d, kind));
 	}
 
-	private create(data: string[], kind: SymbolKind): void {
-		const comp = new CompletionItem(data[0], this.getKind(kind));
+	private create(data: string[], kind: CompletionItemKind): void {
+		const comp = new CompletionItem(data[0], kind);
 		comp.detail = data[1];
 		comp.documentation = data[2];
 		comp.sortText = ('0000' + this.completions.length).slice(-4);
 		this.completions.push(comp);
-	}
-
-	private getKind(kind: SymbolKind): CompletionItemKind {
-		switch (kind) {
-			case SymbolKind.Module:
-				return CompletionItemKind.Module;
-			case SymbolKind.Class:
-				return CompletionItemKind.Class;
-			case SymbolKind.Struct:
-				return CompletionItemKind.Struct;
-			case SymbolKind.Constant:
-				return CompletionItemKind.Constant;
-			case SymbolKind.Enum:
-				return CompletionItemKind.Enum;
-			case SymbolKind.Function:
-				return CompletionItemKind.Function;
-			case SymbolKind.Property:
-				return CompletionItemKind.Property;
-			case SymbolKind.Method:
-				return CompletionItemKind.Method;
-			case SymbolKind.Variable:
-				return CompletionItemKind.Variable;
-		}
 	}
 }
 

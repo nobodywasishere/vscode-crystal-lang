@@ -13,20 +13,23 @@ import {
 	TextDocument,
 } from 'vscode';
 
-const MODULE_OR_LIB_PATTERN =
-	/^\s*(?:private\s+)?(?:module|lib)\s+(\w+)[\r\n;]?$/;
+const TYPE_PATTERN =
+	/^\s*(?:private\s+)?(?:abstract\s+)?(module|lib|class|struct|record|enum|union)\s+(\w+(?:::\w+)*)\b/;
+const TYPE_KINDS = {
+	module: SymbolKind.Module,
+	lib: SymbolKind.Module,
+	class: SymbolKind.Class,
+	struct: SymbolKind.Struct,
+	record: SymbolKind.Struct,
+	enum: SymbolKind.Enum,
+	union: SymbolKind.Enum,
+};
 const MACRO_PATTERN =
 	/^\s*(?:private\s+)?macro\s+(\w+)(?:[\w\(\)\*,_]+)?[\r\n;]?$/;
-const CLASS_PATTERN =
-	/^\s*(?:abstract\s+)?(?:private\s+)?class\s+(\w+)(?:\s+<\s+\w+)?[\r\n;]?$/;
-const STRUCT_PATTERN =
-	/^\s*(?:abstract\s+)?(?:private\s+)?(?:struct|record)\s+(\w+)(?:\s+<\s+\w+)?(?:.+do(?:\s+\|.+\|)?)?[\r\n;]?$/;
 const CONSTANT_PATTERN =
-	/^\s*(?:([A-Z0-9_]+)\s+=.+|(?:private\s+)?(?:alias|type)\s+(\w+))[\r\n;]?$/;
-const ENUM_OR_UNION_PATTERN =
-	/^\s*(?:private\s+)?(?:enum|union)\s+(\w+)[\r\n;]?$/;
+	/^\s*(?:private\s+)?(?:(?:alias|type)\s+)?([A-Z]\w*)\s*=(?!=|>)/;
 const DEF_PATTERN =
-	/^\s*(abstract\s+)?(?:(?:private|protected)\s+)?(def|fun)\s+([^\( ]*)(?:[\(\)\*:,]+)?.*$/;
+	/^\s*(abstract\s+)?(?:(?:private|protected)\s+)?(def|fun)\s+([^\s(;]+)/;
 const PROPERTY_PATTERN =
 	/^\s*(?:(?:private|protected)\s+)?(?:class_)?(?:property|getter|setter)(?:!|\?)?\s+(\w+)(?:(?:\s+:\s+\w+)?(?:\s*=.+)?)?(?:,\s*)?[\r\n;]?/;
 const IVAR_PATTERN = /^\s*@(\w+)\s+[:=].+[\r\n;]?$/;
@@ -35,14 +38,14 @@ const VARIABLE_PATTERN = /^\s*(\w+)\s+[:=].+[\r\n;]?$/;
 
 class CrystalDocumentSymbolProvider implements DocumentSymbolProvider {
 	private symbols: SymbolInformation[];
-	private container: string[];
+	private containers: { name: string; indent: number }[];
 
 	provideDocumentSymbols(
 		document: TextDocument,
 		token: CancellationToken
 	): ProviderResult<SymbolInformation[] | DocumentSymbol[]> {
 		this.symbols = [];
-		this.container = [];
+		this.containers = [];
 
 		if (document.fileName.endsWith(".ecr")) return;
 
@@ -54,11 +57,21 @@ class CrystalDocumentSymbolProvider implements DocumentSymbolProvider {
 		for (let [index, line] of lines.entries()) {
 			if (/^\s*#.*/.test(line)) continue;
 
+			// Only a matching dedent closes the enclosing type. Inner methods and
+			// control flow have their own ends and do not create type containers.
+			const indent = line.search(/\S/);
+			if (/^\s*end\b/.test(line)) {
+				while (this.containers.length && this.containers[this.containers.length - 1].indent >= indent) {
+					this.containers.pop();
+				}
+				continue;
+			}
+
 			matches = DEF_PATTERN.exec(line);
 			if (matches && matches.length) {
 				this.create(
 					matches[3],
-					this.container.length ? SymbolKind.Method : SymbolKind.Function,
+					this.containers.length ? SymbolKind.Method : SymbolKind.Function,
 					document,
 					index
 				);
@@ -71,37 +84,20 @@ class CrystalDocumentSymbolProvider implements DocumentSymbolProvider {
 				continue;
 			}
 
-			matches = CLASS_PATTERN.exec(line);
-			if (matches && matches.length) {
-				this.create(matches[1], SymbolKind.Class, document, index);
-				this.container.push(matches[1]);
+			matches = TYPE_PATTERN.exec(line);
+			if (matches) {
+				const [, type, name] = matches;
+				this.create(name, TYPE_KINDS[type], document, index);
+				const opensBlock = type !== 'record' || /\bdo\s*(?:#.*)?$/.test(line);
+				if (opensBlock && !/;\s*end\s*(?:#.*)?$/.test(line)) {
+					this.containers.push({ name, indent });
+				}
 				continue;
 			}
 
 			matches = PROPERTY_PATTERN.exec(line);
 			if (matches && matches.length) {
 				this.create(matches[1], SymbolKind.Method, document, index);
-				continue;
-			}
-
-			matches = STRUCT_PATTERN.exec(line);
-			if (matches && matches.length) {
-				this.create(matches[1], SymbolKind.Struct, document, index);
-				this.container.push(matches[1]);
-				continue;
-			}
-
-			matches = MODULE_OR_LIB_PATTERN.exec(line);
-			if (matches && matches.length) {
-				this.create(matches[1], SymbolKind.Module, document, index);
-				this.container.push(matches[1]);
-				continue;
-			}
-
-			matches = ENUM_OR_UNION_PATTERN.exec(line);
-			if (matches && matches.length) {
-				this.create(matches[1], SymbolKind.Enum, document, index);
-				this.container.push(matches[1]);
 				continue;
 			}
 
@@ -128,14 +124,8 @@ class CrystalDocumentSymbolProvider implements DocumentSymbolProvider {
 				this.create(matches[1], SymbolKind.Variable, document, index);
 				continue;
 			}
-
-			if (/\s*end(?:\..*)?$/.test(line)) {
-				this.container.pop();
-				continue;
-			}
 		}
 
-		// crystalOutputChannel.appendLine(this.symbols);
 		return this.symbols;
 	}
 
@@ -147,7 +137,7 @@ class CrystalDocumentSymbolProvider implements DocumentSymbolProvider {
 	): void {
 		const loc = new Location(uri, new Position(index, 0));
 		this.symbols.push(
-			new SymbolInformation(name, kind, this.container[index - 1], loc)
+			new SymbolInformation(name, kind, this.containers[this.containers.length - 1]?.name, loc)
 		);
 	}
 }
