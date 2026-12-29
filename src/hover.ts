@@ -1,11 +1,8 @@
-import { existsSync, readdirSync } from 'fs';
 import * as path from 'path';
 import {
-	CancellationToken,
 	DocumentSelector,
 	ExtensionContext,
 	Hover,
-	HoverProvider,
 	languages,
 	MarkdownString,
 	Position,
@@ -14,270 +11,94 @@ import {
 	workspace,
 } from 'vscode';
 import { KEYWORDS } from './definitions/index';
-import {
-	crystalOutputChannel,
-	findProblems,
-	getCrystalLibPath,
-	getMainForShard,
-	setStatusBar,
-	compiler_mutex,
-	getWorkspaceFolder,
-	getCompilerPath,
-	execAsync,
-	getCursorPath,
-	getShardMainPath,
-	shellEscape,
-	shellEscapeMain
-} from './tools';
 import { crystalConfiguration } from './extension';
+import { requirePattern, resolveRequire } from './requires';
+import {
+	crystalOutputChannel, findProblems, setStatusBar, compiler_mutex, getWorkspaceFolder,
+	getCompilerPath, execAsync, getCursorPath, getShardMainPath, shellEscape, shellEscapeMain,
+} from './tools';
 
-class CrystalHoverProvider implements HoverProvider {
-	previousDoc = undefined;
-	previousText = "";
+export function registerHover(selector: DocumentSelector, context: ExtensionContext): void {
+	context.subscriptions.push(languages.registerHoverProvider(selector, {
+		async provideHover(document, position, token) {
+			const line = document.lineAt(position.line);
+			if (!line.text || /^\s*#(?!{)/.test(line.text)) return;
+			const match = requirePattern.exec(line.text);
+			if (match) return requireHover(document, line, match[1]);
+			if (compiler_mutex.isLocked()) return;
 
-	async provideHover(
-		document: TextDocument,
-		position: Position,
-		token: CancellationToken
-	): Promise<Hover> {
-		if (compiler_mutex.isLocked()) return;
+			const range = document.getWordRangeAtPosition(position, crystalConfiguration.wordPattern);
+			if (!range) return;
+			const word = document.getText(range);
+			if (KEYWORDS.includes(word)) return;
 
-		const line = document.lineAt(position.line);
-		if (!line.text || /^#(?!{).+/.test(line.text)) return;
-		if (/require\s+"(\.{1,2}\/[\w\*\/]+)"/.test(line.text))
-			return await this.provideLocalRequireHover(document, line);
-
-		if (/require\s+"([\w\/v-]+)"/.test(line.text))
-			return await this.provideShardRequireHover(document, line);
-
-		const pattern = crystalConfiguration.wordPattern;
-		const wordRange = document.getWordRangeAtPosition(position, pattern)
-		const text = document.getText(wordRange);
-		if (KEYWORDS.includes(text)) return; // TODO: potential custom keyword highlighting/info support? Rust??
-
-		const dispose = setStatusBar('running context tool...');
-
-		return await compiler_mutex.acquire()
-			.then(async (release) => {
-				return this.provideHoverInternal(document, position, line, text)
-					.catch((err) => {
-						if (err && err.stderr) {
-							findProblems(err.stderr, document.uri)
-							crystalOutputChannel.appendLine(`[Hover] error: ${JSON.stringify(err.stderr)}`);
-						} else if (err && err.message) {
-							crystalOutputChannel.appendLine(`[Hover] error: ${err.message}`);
-						} else {
-							crystalOutputChannel.appendLine(`[Hover] error: ${JSON.stringify(err)}`)
-						}
-						return undefined;
-					})
-					.finally(() => {
-						release()
-					})
-			})
-			.finally(() => {
-				dispose()
-			});
-	}
-
-	private async provideHoverInternal(document: TextDocument, position: Position, line: TextLine, text: string): Promise<Hover> {
-		crystalOutputChannel.appendLine('[Hover] getting context...');
-		const res = await spawnContextTool(document, position)
-
-		if (res === undefined) {
-			throw new Error('no context found');
-		}
-
-		if (res.status !== 'ok') {
-			crystalOutputChannel.appendLine(`[Hover] failed: ${res.message}`);
-			throw res;
-		}
-
-		// TODO: Filter/select based on text around cursor position
-		// will provide multiple contexts / all contexts on line
-		crystalOutputChannel.appendLine(`[Hover] context: ${res.message}`)
-		crystalOutputChannel.appendLine(`[Hover] context: ${JSON.stringify(res)}`)
-
-		var ctx_key = line.text;
-		var ctx = res.contexts!.find(c => c[ctx_key]);
-		var ctx_value: string;
-
-		if (ctx !== undefined) {
-			ctx_value = ctx[ctx_key];
-		} else {
-			ctx_key = text
-			ctx = res.contexts!.find(c => c[ctx_key]);
-		}
-
-		if (ctx !== undefined) {
-			ctx_value = ctx[ctx_key];
-		} else {
-			ctx_key = text
-			for (var i = 0; i < res.contexts!.length; i += 1) {
-				const context: Record<string, string> = res.contexts![i]
-				const key = Object.keys(context).find(key => key.includes(ctx_key))
-
-				if (key) {
-					ctx = context as Record<string, string>
-					ctx_value = ctx[key]
-					break
-				}
-			}
-		}
-
-		if (ctx === undefined || ctx_key.includes("\n")) {
-			return undefined;
-		}
-
-		crystalOutputChannel.appendLine(`[Hover] context: ${ctx_key}: ${JSON.stringify(ctx_value)}`);
-
-		const md = new MarkdownString().appendCodeblock(
-			ctx_key + " : " + ctx_value,
-			'crystal'
-		);
-		return new Hover(md);
-	}
-
-	// TODO: implement symbol check
-	// private provideSymbolContext()
-
-	private async provideLocalRequireHover(
-		document: TextDocument,
-		line: TextLine
-	): Promise<Hover> {
-		const folder = getWorkspaceFolder(document.uri);
-
-		const md = new MarkdownString();
-		let match = /"(\.{1,2}\/[\w\*\/]+)"/.exec(line.text)[1];
-		crystalOutputChannel.appendLine('[Hover] identifying local require');
-
-		if (match.includes('*')) {
-			const glob_path = path.join(path.dirname(document.uri.fsPath).replace(folder.uri.fsPath + path.sep, ""), match)
-			crystalOutputChannel.appendLine(`[Hover] globbing: ${glob_path}`);
-			const files = await workspace.findFiles(glob_path);
-			if (!files.length) return;
-			const lines: string[] = [];
-
-			for (let file of files.slice(0, 10)) {
-				lines.push(`- [${path.relative(folder.uri.fsPath, file.fsPath)}](file:${path.sep}${path.sep}${file.fsPath})`);
-			}
-			lines.sort();
-
-			const extra = files.length - 10;
-			if (extra > 0) lines.push(`\n...and ${extra} more`);
-			md.appendText(`Resolved ${files.length} sources:\n`)
-				.appendMarkdown(lines.join('\n'));
-		} else {
-			if (!match.endsWith('.cr')) match += '.cr';
-			const dir = path.dirname(document.fileName);
-			const src = path.resolve(dir, match);
-			if (!existsSync(src)) return;
-			crystalOutputChannel.appendLine(`[Hover] resolved: ${src}`);
-			const relative = path.relative(folder.uri.fsPath, src)
-			md.appendCodeblock(`require "${relative}"`, 'crystal')
-				.appendMarkdown(`[Go to source](file:${path.sep}${path.sep}${src})`);
-		}
-
-		return new Hover(md, line.range);
-	}
-
-	private async provideShardRequireHover(
-		document: TextDocument,
-		line: TextLine
-	): Promise<Hover> {
-		const folder = getWorkspaceFolder(document.uri);
-		const md = new MarkdownString();
-		const match = /"([\w\/v-]+)"/.exec(line.text)[1];
-		crystalOutputChannel.appendLine('[Hover] identifying shard/lib require');
-
-		const main = getMainForShard(document, match);
-		if (main) {
-			crystalOutputChannel.appendLine(`[Hover] resolved: ${main}`);
-
-			md.appendCodeblock(`require "${path.relative(folder.uri.fsPath, main)}"`, 'crystal').appendMarkdown(
-				`[Go to source](file:${path.sep}${path.sep}${main})`
-			);
-		} else {
-			try {
-				crystalOutputChannel.appendLine('[Hover] getting crystal path...');
-				const libpath = await getCrystalLibPath();
-				let fp = path.join(libpath, match);
-				if (!existsSync(fp)) {
-					fp += '.cr';
-					if (!existsSync(fp)) return;
-				}
-				crystalOutputChannel.appendLine(`[Hover] resolved: ${fp}`);
-
-				if (!fp.endsWith('.cr')) {
-					if (existsSync(fp + '.cr')) {
-						fp += '.cr';
-					} else {
-						// TODO: levenshtein the fuck out of this
-						fp = path.join(fp, readdirSync(fp)[0]);
-						crystalOutputChannel.appendLine(`[Hover] expanded to: ${fp}`);
+			return compiler_mutex.runExclusive(async () => {
+				if (token?.isCancellationRequested) return;
+				const dispose = setStatusBar('running context tool...');
+				try {
+					const result = await spawnContextTool(document, position);
+					if (result?.status !== 'ok') return;
+					const contexts = result.contexts ?? [];
+					for (const key of [line.text, word]) {
+						const ctx = contexts.find(c => Object.prototype.hasOwnProperty.call(c, key));
+						if (ctx) return typeHover(key, ctx[key]);
 					}
+					// Crystal may return the enclosing expression rather than the word.
+					for (const ctx of contexts) {
+						const key = Object.keys(ctx).find(k => k.includes(word));
+						if (key) return typeHover(word, ctx[key]);
+					}
+				} catch (err) {
+					crystalOutputChannel.appendLine(`[Hover] ${err.stderr || err.message || err}`);
+				} finally {
+					dispose();
 				}
+			});
+		},
+	}));
+}
 
-				md.appendCodeblock(`require "${match}"`, 'crystal').appendMarkdown(
-					`[Go to source](file:${path.sep}${path.sep}${fp})`
-				);
-			} catch (err) {
-				crystalOutputChannel.appendLine(`[Hover] failed: ${JSON.parse(err.stderr).message}`);
-				return;
-			}
-		}
+function typeHover(key: string, type: string): Hover {
+	return new Hover(new MarkdownString().appendCodeblock(`${key} : ${type}`, 'crystal'));
+}
 
-		return new Hover(md, line.range);
+async function requireHover(document: TextDocument, line: TextLine, name: string) {
+	const sources = await resolveRequire(document, name);
+	if (!sources.length) return;
+	const root = getWorkspaceFolder(document.uri).uri.fsPath;
+	const md = new MarkdownString();
+	if (name.includes('*')) {
+		const links = sources.slice(0, 10).map(uri =>
+			`- [${path.relative(root, uri.fsPath)}](${uri.toString()})`);
+		md.appendText(`Resolved ${sources.length} sources:\n`).appendMarkdown(links.sort().join('\n'));
+		if (sources.length > 10) md.appendText(`\n...and ${sources.length - 10} more`);
+	} else {
+		const uri = sources[0];
+		const relative = path.relative(root, uri.fsPath);
+		md.appendCodeblock(`require "${relative.startsWith('..') ? name : relative}"`, 'crystal')
+			.appendMarkdown(`[Go to source](${uri.toString()})`);
 	}
+	return new Hover(md, line.range);
 }
-
-export function registerHover(
-	selector: DocumentSelector,
-	context: ExtensionContext
-): void {
-	context.subscriptions.push(
-		languages.registerHoverProvider(selector, new CrystalHoverProvider())
-	);
-}
-
 
 interface ContextResponse {
 	status: string;
-	message: string;
 	contexts?: Record<string, string>[];
 }
 
-interface ContextError {
-	file: string;
-	line: number;
-	column: number;
-	message: string;
-}
-
-async function spawnContextTool(
-	document: TextDocument,
-	position: Position,
-	dry_run: boolean = false
-): Promise<ContextResponse> {
+async function spawnContextTool(document: TextDocument, position: Position): Promise<ContextResponse> {
+	const main = await getShardMainPath(document);
+	if (!main) return;
 	const compiler = await getCompilerPath();
 	const cursor = getCursorPath(document, position);
 	const config = workspace.getConfiguration('crystal-lang');
-	// Spec files shouldn't have main set to something in src/
-	// but are instead their own main files
-	const main = await getShardMainPath(document);
-	if (!main) return;
-
-	const cmd = `${shellEscape(compiler)} tool context -c ${shellEscape(cursor)} ${shellEscapeMain(main)} -f json --no-color  ${config.get<string>("flags")}`
-	const folder = getWorkspaceFolder(document.uri)
-
+	const cmd = `${shellEscape(compiler)} tool context -c ${shellEscape(cursor)} ${shellEscapeMain(main)} -f json --no-color ${config.get<string>('flags')}`;
+	const folder = getWorkspaceFolder(document.uri);
 	crystalOutputChannel.appendLine(`[Context] (${folder.name}) $ ${cmd}`);
-
-	return await execAsync(cmd, folder.uri.fsPath, `crystal-${folder.name}-${path.basename(main)}`)
-		.then((response) => {
-			findProblems(response, document.uri);
-			return JSON.parse(response);
-		}).catch((err) => {
-			findProblems(err.stderr, document.uri);
-			crystalOutputChannel.appendLine(`[Context] error: ${err.stderr}`)
-		})
+	try {
+		return JSON.parse(await execAsync(cmd, folder.uri.fsPath, `crystal-${folder.name}-${path.basename(main)}`));
+	} catch (err) {
+		findProblems(err.stderr, document.uri, path.resolve(folder.uri.fsPath, main));
+		throw err;
+	}
 }

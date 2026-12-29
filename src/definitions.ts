@@ -1,47 +1,32 @@
-import { existsSync } from 'fs';
+import { requirePattern, resolveRequire } from './requires';
 import * as path from 'path';
 import {
 	CancellationToken,
-	Definition,
 	DefinitionProvider,
 	DocumentSelector,
 	ExtensionContext,
 	languages,
 	Location,
-	LocationLink,
 	Position,
 	TextDocument,
 	Uri,
 	workspace,
 	WorkspaceFolder,
 } from 'vscode';
-import { crystalOutputChannel, execAsync, findProblems, getCompilerPath, getCursorPath, getShardMainPath, getWorkspaceFolder, shellEscape, shellEscapeMain } from './tools';
+import { crystalOutputChannel, editorColumn, execAsync, findProblems, getCompilerPath, getCursorPath, getShardMainPath, getWorkspaceFolder, shellEscape, shellEscapeMain } from './tools';
 
 class CrystalDefinitionProvider implements DefinitionProvider {
 	async provideDefinition(
 		document: TextDocument,
 		position: Position,
 		token: CancellationToken
-	): Promise<LocationLink[] | Definition> {
+	): Promise<Location[]> {
+		if (token.isCancellationRequested) return [];
 		const line = document.lineAt(position.line);
-		const matches = /^require\s+"(.+)"\s*$/.exec(line.text);
-
-		if (matches?.length > 1) {
-			let text = matches[1];
-			if (text.includes('*')) return [];
-			const dir = path.dirname(document.fileName);
-			crystalOutputChannel.appendLine(`[Implementations] identified: ${text}`);
-
-			if (/^\.{1,2}\/\w+/.test(text)) {
-				if (!text.endsWith('.cr')) text += '.cr';
-				const loc = path.join(dir, text);
-				if (!existsSync(loc)) return [];
-
-				return new Location(Uri.file(loc), new Position(0, 0));
-			}
-
-			// TODO: implement shard lookup
-			return [];
+		const match = requirePattern.exec(line.text);
+		if (match) {
+			const sources = await resolveRequire(document, match[1]);
+			return sources.map(uri => new Location(uri, new Position(0, 0)));
 		}
 
 		try {
@@ -57,26 +42,13 @@ class CrystalDefinitionProvider implements DefinitionProvider {
 				return [];
 			}
 
-			const links: Location[] = [];
-			for (let impl of res.implementations!) {
-				links.push(
-					new Location(
-						Uri.file(impl.filename),
-						new Position(impl.line - 1, impl.column - 1)
-					)
-				);
-			}
-
-			return links;
+			return (res.implementations ?? []).map(impl => {
+				const uri = Uri.file(impl.filename);
+				const line = impl.line - 1;
+				return new Location(uri, new Position(line, editorColumn(uri, line, impl.column - 1)));
+			});
 		} catch (err) {
-			if (err.stderr) {
-				findProblems(err.stderr, document.uri)
-				crystalOutputChannel.appendLine(`[Implementations] failed: ${err.stderr}`)
-			} else if (err.message) {
-				crystalOutputChannel.appendLine(`[Implementations] failed: ${err.message}`);
-			} else {
-				crystalOutputChannel.appendLine(`[Implementations] failed: ${JSON.stringify(err)}`);
-			}
+			crystalOutputChannel.appendLine(`[Implementations] failed: ${err.stderr || err.message || err}`);
 			return [];
 		}
 	}
@@ -119,7 +91,10 @@ async function spawnImplTool(
 
 	crystalOutputChannel.appendLine(`[Implementations] (${folder.name}) $ ${cmd}`);
 
-	return JSON.parse(
-		await execAsync(cmd, folder.uri.fsPath, `crystal-${folder.name}-${path.basename(main)}`)
-	);
+	try {
+		return JSON.parse(await execAsync(cmd, folder.uri.fsPath, `crystal-${folder.name}-${path.basename(main)}`));
+	} catch (err) {
+		findProblems(err.stderr, document.uri, path.resolve(folder.uri.fsPath, main));
+		throw err;
+	}
 }

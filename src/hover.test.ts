@@ -1,3 +1,4 @@
+import { exec } from 'child_process';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // What the mocked compiler and file system return
@@ -65,16 +66,16 @@ describe('hover', () => {
 		uri: { fsPath: fileName },
 		fileName,
 		lineAt: () => ({ text: 'foo = 1' }),
-		getWordRangeAtPosition: () => undefined,
+		getWordRangeAtPosition: () => ({ start: 0, end: 3 }),
 		getText: () => 'foo',
 	} as any;
 
-	const hover = async () => {
+	const hover = async (doc = document) => {
 		registerHover('crystal', { subscriptions: [] } as any);
 		const provider = vi.mocked(languages.registerHoverProvider).mock.lastCall![1];
 		// A hover that never settles must fail the test, not hang it
 		return await Promise.race([
-			provider.provideHover(document, { line: 0, character: 0 } as any, undefined as any),
+			provider.provideHover(doc, { line: 0, character: 0 } as any, undefined as any),
 			new Promise((_, reject) => setTimeout(() => reject(new Error('the hover never finished')), 500)),
 		]) as any;
 	};
@@ -87,6 +88,7 @@ describe('hover', () => {
 	};
 
 	beforeEach(() => {
+		vi.clearAllMocks();
 		compiler_mutex.cancel();
 		compiler_mutex.release();
 		works();
@@ -94,6 +96,25 @@ describe('hover', () => {
 
 	it('shows the type', async () => {
 		expect((await hover()).contents.value).toBe('foo : Int32');
+	});
+
+	it.each([
+		['whitespace', { getWordRangeAtPosition: () => undefined }],
+		['a comment', { lineAt: () => ({ text: '  # foo' }) }],
+		['a keyword', { getText: () => 'class' }],
+	])('does not invoke Crystal for %s', async (_label, overrides) => {
+		expect(await hover({ ...document, ...overrides })).toBeUndefined();
+		expect(exec).not.toHaveBeenCalled();
+	});
+
+	it('prefers an exact context key to a longer expression containing the word', async () => {
+		context = { stdout: JSON.stringify({ status: 'ok', contexts: [{ foobar: 'String' }, { foo: 'Int32' }] }) };
+		expect((await hover()).contents.value).toBe('foo : Int32');
+	});
+
+	it('shows the type of an enclosing expression when there is no exact match', async () => {
+		context = { stdout: JSON.stringify({ status: 'ok', contexts: [{ 'foo()': 'Bool' }] }) };
+		expect((await hover()).contents.value).toBe('foo : Bool');
 	});
 
 	it.each<[string, () => void]>([

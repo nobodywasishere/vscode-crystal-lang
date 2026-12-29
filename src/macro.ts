@@ -5,26 +5,23 @@ import path = require('path');
 export const macroOutputChannel = window.createOutputChannel("Crystal Macro", "markdown")
 
 export function registerMacroExpansion() {
-  commands.registerCommand('crystal-lang.showMacroExpansion', async function () {
+  return commands.registerCommand('crystal-lang.showMacroExpansion', async function () {
     const activeEditor = window.activeTextEditor;
+    if (!activeEditor || activeEditor.document.languageId !== 'crystal' || activeEditor.document.uri.scheme !== 'file') return;
     const document = activeEditor.document;
     const position = activeEditor.selection.active;
 
-    const response = await spawnMacroExpandTool(document, position)
-      .then((resp) => {
-        if (resp) {
-          return resp
-        } else {
-          return undefined
-        }
-      })
-
-    if (response) {
-      macroOutputChannel.appendLine("```crystal\n" + response + "```\n")
-    } else {
-      macroOutputChannel.appendLine("# No macro expansion found")
+    try {
+      const response = await spawnMacroExpandTool(document, position);
+      if (response) {
+        macroOutputChannel.appendLine("```crystal\n" + response + "```\n");
+      } else {
+        macroOutputChannel.appendLine("# No macro expansion found");
+      }
+    } catch (err) {
+      macroOutputChannel.appendLine("Macro expansion failed. " + (err.message || err.stderr || err));
     }
-    macroOutputChannel.show()
+    macroOutputChannel.show();
   })
 }
 
@@ -40,16 +37,16 @@ export async function spawnMacroExpandTool(document: TextDocument, position: Pos
   const cmd = `${shellEscape(compiler)} tool expand ${shellEscapeMain(main)} --cursor ${shellEscape(cursor)} ${config.get<string>("flags")}`
 
   crystalOutputChannel.appendLine(`[Macro Expansion] (${folder.name}) $ ` + cmd)
-  return await execAsync(cmd, folder.uri.fsPath, `crystal-${folder.name}-${path.basename(main)}`)
-    .then((response) => {
-      return response;
-    })
-    .catch(async (err) => {
-      const new_cmd = cmd + ' -f json'
-      await execAsync(new_cmd, folder.uri.fsPath, `crystal-${folder.name}-${path.basename(main)}`)
-        .catch((err) => {
-          findProblems(err.stderr, document.uri)
-          crystalOutputChannel.appendLine(`[Macro Expansion] Error: ${err.message}`)
-        })
-    });
+  const cache = `crystal-${folder.name}-${path.basename(main)}`;
+  try {
+    return await execAsync(cmd, folder.uri.fsPath, cache);
+  } catch {
+    // Ask Crystal for structured diagnostics only when expansion failed.
+    try {
+      await execAsync(cmd + ' -f json', folder.uri.fsPath, cache);
+    } catch (err) {
+      findProblems(err.stderr, document.uri, path.resolve(folder.uri.fsPath, main));
+      crystalOutputChannel.appendLine(`[Macro Expansion] Error: ${err.message}`);
+    }
+  }
 }

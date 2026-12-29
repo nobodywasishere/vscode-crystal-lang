@@ -1,6 +1,5 @@
 import {
 	ExtensionContext,
-	IndentAction,
 	LanguageConfiguration,
 	languages,
 	workspace,
@@ -15,7 +14,7 @@ import { registerMacroExpansion } from './macro';
 import { crystalOutputChannel } from './tools';
 import { registerTasks } from './tasks';
 import { existsSync } from 'fs';
-import { LanguageClient, LanguageClientOptions, DocumentSelector, MessageTransports, ServerOptions } from "vscode-languageclient/node"
+import { LanguageClient, LanguageClientOptions, DocumentSelector, ServerOptions } from "vscode-languageclient/node"
 import { registerProblems } from './problems';
 
 const selector: DocumentSelector = [
@@ -27,15 +26,15 @@ export const crystalConfiguration = <LanguageConfiguration>{
 	comments: { lineComment: '#' },
 	indentationRules: {
 		increaseIndentPattern:
-			/^\s*((begin|(private\s+abstract|private|abstract)\s+(module|class|struct|enum)|class|struct|(private|protected)\s+def|def|fun|macro|else|elsif|ensure|for|if|module|enum|rescue|unless|until|when|while|case)|([^#]*\sdo\b)|([^#]*=\s*(case|if|unless)))\b([^#\{;]|("|'|\/).*\4)*(#.*)?$/,
+			/^\s*((begin|(private\s+abstract|private|abstract)\s+(module|class|struct|enum)|class|struct|lib|union|select|in|(private|protected)\s+def|def|fun|macro|else|elsif|ensure|for|if|module|enum|rescue|unless|until|when|while|case)|([^#]*\sdo(?=\s*(?:\|[^|]*\|\s*)?(?:#.*)?$))|([^#]*=\s*(case|if|unless)))\b([^#\{;]|("|'|\/).*\4)*(#.*)?$/,
 		decreaseIndentPattern:
-			/^\s*([}\]]([,)]?\s*(#|$)|\.[a-zA-Z_]\w*\b)|(end|rescue|ensure|else|elsif|when|(?:case[\s\S\n]+)in)\b)/,
+			/^\s*([}\]]([,)]?\s*(#|$)|\.[a-zA-Z_]\w*\b)|(end|rescue|ensure|else|elsif|when|in)\b)/,
 	},
 	wordPattern:
 		/(?:-?(?:0(?:b|o|x))?\d+(?:\.\d+)?(?:_?[iuf]\d+)?)|@{0,2}(?:(?:(?<!:):)?[A-Za-z][^-`~@#%^&()=+[{}|;:'",<>\/.*\]\s\\!?]*[!?]?)/,
 };
 
-let lsp_client: LanguageClient
+let lsp_client: LanguageClient | undefined
 
 export async function activate(context: ExtensionContext): Promise<void> {
 	const config = workspace.getConfiguration("crystal-lang");
@@ -46,10 +45,11 @@ export async function activate(context: ExtensionContext): Promise<void> {
 
 	// Language configuration independent of LSP
 	context.subscriptions.push(
-		languages.setLanguageConfiguration('crystal', crystalConfiguration)
+		languages.setLanguageConfiguration('crystal', crystalConfiguration),
+		registerMacroExpansion()
 	);
 
-	if (existsSync(lsp)) {
+	if (lsp && existsSync(lsp)) {
 		crystalOutputChannel.appendLine(`[Crystal] loading lsp ${lsp}`)
 		const server_env = config["server-env"]
 
@@ -71,14 +71,13 @@ export async function activate(context: ExtensionContext): Promise<void> {
 			outputChannel: crystalOutputChannel
 		}
 		lsp_client = new LanguageClient("Crystal Language", serverOptions, clientOptions)
-		lsp_client.start()
+		await lsp_client.start()
 
 		return;
 	} else {
 		registerCompletion(selector, context);
-		registerFormatter(selector, context);
+		registerFormatter([{ language: 'crystal', scheme: 'file' }, { language: 'crystal', scheme: 'untitled' }], context);
 		registerSymbols(selector, context);
-		registerMacroExpansion();
 		registerTasks(context);
 		if (config["hover"]) registerHover(selector, context);
 		if (config["definitions"]) registerDefinitions(selector, context);
@@ -89,9 +88,7 @@ export async function activate(context: ExtensionContext): Promise<void> {
 }
 
 export function deactivate() {
-	if (lsp_client) {
-		return lsp_client.stop()
-	}
-
-	return;
+	const client = lsp_client;
+	lsp_client = undefined;
+	return client?.stop();
 }
