@@ -1,20 +1,20 @@
 import { tests, TestItem, Range, Position, Uri, WorkspaceFolder, workspace, TestRunProfileKind, TestMessage, TestRun, TestRunRequest } from "vscode";
 import * as junit2json from 'junit2json';
 import * as path from 'path';
-import { setStatusBar, crystalOutputChannel, getWorkspaceFolder, execAsync, findProblems, getCompilerPath, shellEscape, getCrystalVersion } from "./tools";
-import { existsSync, readFile } from "fs";
+import { setStatusBar, crystalOutputChannel, getWorkspaceFolder, execAsync, clearProblems, findProblems, getCompilerPath, shellEscape, getCrystalVersion } from "./tools";
+import { existsSync, promises as fs } from "fs";
 import { Mutex } from "async-mutex";
 import temp = require("temp");
 
 const spec_runner_mutex = new Mutex();
 
-enum ItemType {
-  File,
-  TestCase
+// Crystal's JUnit output can contain multiple examples with the same name.
+function testId(test: TestCase): string {
+  return `${test.file}:${test.line ?? ''} ${test.name}`;
 }
 
 export class CrystalTestingProvider {
-  private workspaceFolders: WorkspaceFolder[]
+  private workspaceFolders: WorkspaceFolder[] = []
   private controller = tests.createTestController(
     'crystalSpecs',
     'Crystal Specs'
@@ -24,32 +24,22 @@ export class CrystalTestingProvider {
     this.refreshSpecWorkspaceFolders()
     this.refreshTestCases()
 
-
     workspace.onDidSaveTextDocument(e => {
       if (e.uri.scheme === "file" && this.isSpecFile(e.uri.fsPath)) {
-        this.deleteTestItem(e.uri.fsPath);
-        this.getTestCases(getWorkspaceFolder(e.uri), [e.uri.fsPath])
+        return this.getTestCases(getWorkspaceFolder(e.uri), [e.uri.fsPath])
       }
     });
 
-    workspace.onDidChangeWorkspaceFolders((event) => {
+    workspace.onDidChangeWorkspaceFolders(async (event) => {
       this.refreshSpecWorkspaceFolders()
-      for (var i = 0; i < event.added.length; i += 1) {
-        crystalOutputChannel.appendLine("Adding folder to workspace: " + event.added[i].uri.fsPath)
-        this.getTestCases(event.added[i])
+      for (const folder of event.added) {
+        if (this.workspaceFolders.includes(folder)) await this.getTestCases(folder);
       }
-      event.removed.forEach((folder) => {
-        crystalOutputChannel.appendLine("Removing folder from workspace: " + folder.uri.fsPath)
-        this.deleteWorkspaceChildren(folder)
-      })
     });
 
     this.controller.refreshHandler = async () => {
       this.refreshSpecWorkspaceFolders()
-      this.controller.items.forEach((item) => {
-        this.controller.items.delete(item.id)
-      })
-      this.refreshTestCases()
+      await this.refreshTestCases()
     }
   }
 
@@ -59,39 +49,39 @@ export class CrystalTestingProvider {
   }
 
   refreshSpecWorkspaceFolders(): void {
-    let folders = []
-    workspace.workspaceFolders.forEach((folder) => {
-      if (existsSync(`${folder.uri.fsPath}${path.sep}shard.yml`) &&
-        existsSync(`${folder.uri.fsPath}${path.sep}spec`)) {
-        folders.push(folder)
-      }
-    })
-    this.workspaceFolders = folders
+    const folders = workspace.workspaceFolders?.filter(folder =>
+      existsSync(path.join(folder.uri.fsPath, 'shard.yml')) &&
+      existsSync(path.join(folder.uri.fsPath, 'spec'))
+    ) ?? [];
+    for (const previous of this.workspaceFolders) {
+      if (!folders.includes(previous)) this.deleteWorkspaceChildren(previous);
+    }
+    this.workspaceFolders = folders;
   }
 
   async refreshTestCases(): Promise<void> {
-    return new Promise(async () => {
-      for (var i = 0; i < this.workspaceFolders.length; i++) {
-        await this.getTestCases(this.workspaceFolders[i])
-      }
-    })
+    for (const folder of this.workspaceFolders) {
+      await this.getTestCases(folder)
+    }
   }
 
-  async getTestCases(workspace: WorkspaceFolder, paths?: string[]): Promise<void> {
-    if (spec_runner_mutex.isLocked()) {
-      return;
-    }
-
-    const release = await spec_runner_mutex.acquire();
-    const dispose = setStatusBar('searching for specs...');
-
-    await spawnSpecTool(workspace, true, paths)
-      .then((junit) => {
-        if (junit) this.convertJunitTestcases(junit)
-      }).finally(() => {
-        release()
-        dispose()
-      })
+  async getTestCases(folder: WorkspaceFolder, paths?: string[]): Promise<void> {
+    // Wait for a running spec instead of discarding saves. Keep the old tree
+    // visible until the compiler has returned an updated suite.
+    await spec_runner_mutex.runExclusive(async () => {
+      const dispose = setStatusBar('searching for specs...');
+      try {
+        const suite = await spawnSpecTool(folder, true, paths);
+        if (!suite || !this.workspaceFolders.includes(folder)) return;
+        if (paths) paths.forEach(file => this.deleteTestItem(file));
+        else this.deleteWorkspaceChildren(folder);
+        this.convertJunitTestcases(suite);
+      } catch (err) {
+        crystalOutputChannel.appendLine(`[Spec] Error: ${err.message}`);
+      } finally {
+        dispose();
+      }
+    });
   }
 
   async execTestCases(workspace: WorkspaceFolder, paths?: string[]): Promise<junit2json.TestSuite | void> {
@@ -113,64 +103,41 @@ export class CrystalTestingProvider {
 
   runProfile = this.controller.createRunProfile('Run', TestRunProfileKind.Run,
     async (request, token) => {
-      if (spec_runner_mutex.isLocked()) {
-        return;
-      }
-
       const release = await spec_runner_mutex.acquire();
-
       const run = this.controller.createTestRun(request);
       const start = Date.now();
 
       try {
-        let runnerArgs = []
-        this.controller.items.forEach((item) => {
-          let generated = this.generateRunnerArgs(item, request.include, request.exclude)
-          if (generated.length > 0 && !(runnerArgs.includes(generated))) {
-            runnerArgs = runnerArgs.concat(generated)
+        if (token.isCancellationRequested) return;
+
+        const groups = new Map<WorkspaceFolder, { files: string[], lines: string[] }>();
+        this.controller.items.forEach(item => {
+          const args = this.generateRunnerArgs(item, request.include, request.exclude);
+          if (!args.length) return;
+          const folder = getWorkspaceFolder(item.uri);
+          if (!groups.has(folder)) groups.set(folder, { files: [], lines: [] });
+          const { files, lines } = groups.get(folder);
+          for (const arg of args) {
+            if (/:\d+$/.test(arg)) lines.push(arg);
+            else files.push(arg);
           }
-        })
+        });
 
-        // Mark tests as started for visual feedback
-        if (request.include) {
-          request.include.forEach((item) => {
-            this.markTestsAsStarted(run, item);
-          });
-        }
+        request.include?.forEach(item => this.markTestsAsStarted(run, item, request.exclude));
 
-        let workspaces: WorkspaceFolder[] = []
-        runnerArgs.forEach((arg) => {
-          const uri = Uri.file(arg)
-          const space = getWorkspaceFolder(uri)
-          if (space !== undefined && !workspaces.includes(space)) {
-            workspaces.push(space)
-          }
-        })
-
-        if (token.isCancellationRequested) {
-          return;
-        }
-
-        for (var i = 0; i < workspaces.length; i++) {
-          let args = []
-          runnerArgs.forEach((arg) => {
-            if (workspaces[i] == getWorkspaceFolder(Uri.file(arg)) && !(args.includes(arg))) {
-              args.push(arg)
-            }
-          })
-
-          await this.execTestCases(workspaces[i], args)
-            .then(result => {
-              if (result) this.parseTestCaseResults(result, request, run);
-            }).catch(err => {
-              crystalOutputChannel.appendLine("[Spec] Error: " + err.message)
-              run.end()
-            });
-
-          if (token.isCancellationRequested) {
-            return;
+        for (const [folder, { files, lines }] of groups) {
+          // Crystal applies location filters to the entire invocation. Mixed
+          // selections would silently drop every file without a line number.
+          for (const args of [files, lines]) {
+            if (token.isCancellationRequested) return;
+            if (!args.length) continue;
+            const result = await this.execTestCases(folder, [...new Set(args)]);
+            if (token.isCancellationRequested) return;
+            if (result) this.parseTestCaseResults(result, request, run);
           }
         }
+      } catch (err) {
+        crystalOutputChannel.appendLine("[Spec] Error: " + err.message)
       } finally {
         release();
         crystalOutputChannel.appendLine(`Finished execution in ${Date.now() - start}ms`)
@@ -181,99 +148,64 @@ export class CrystalTestingProvider {
   );
 
   private parseTestCaseResults(result: TestSuite, request: TestRunRequest, run: TestRun) {
-    result.testcase.forEach((testcase: TestCase) => {
-      let exists: TestItem = undefined;
-      this.controller.items.forEach((child: TestItem) => {
-        if (exists === undefined) {
-          exists = this.getChild(testcase.file + " " + testcase.name, child);
-        }
+    result.testcase?.forEach((testcase: TestCase) => {
+      let item: TestItem;
+      this.controller.items.forEach(child => {
+        if (!item) item = this.getChild(testId(testcase), child);
       });
+      if (!item || request.exclude?.includes(item)) return;
 
-      if (exists) {
-        if (!(request.include && request.include.includes(exists)) || !(request.exclude?.includes(exists))) {
-          if (testcase.error) {
-            run.failed(exists,
-              new TestMessage(
-                testcase.error.map((v) => {
-                  return this.formatErrorMessage(v)
-                }).join("\n\n\n")
-              ),
-              testcase.time * 1000);
-          } else if (testcase.failure) {
-            run.failed(exists,
-              new TestMessage(
-                testcase.failure.map((v) => {
-                  return this.formatErrorMessage(v)
-                }).join("\n\n\n")
-              ),
-              testcase.time * 1000);
-          } else {
-            run.passed(exists, testcase.time * 1000);
-          }
-        }
+      const errors = testcase.error ?? testcase.failure;
+      const duration = testcase.time * 1000;
+      if (testcase.skipped) {
+        run.skipped(item);
+      } else if (errors) {
+        const message = errors.map(error => this.formatErrorMessage(error)).join("\n\n\n");
+        run.failed(item, new TestMessage(message), duration);
+      } else {
+        run.passed(item, duration);
       }
     });
   }
 
   private formatErrorMessage(v: junit2json.Details): string {
-    return `\n  ${v.message.replace("\n", "\n  ")}\n\n${v.inner}`
+    return `\n  ${(v.message ?? "").replace("\n", "\n  ")}\n\n${v.inner ?? ""}`
   }
 
   /**
    * Recursively mark a test item and its children as started
    */
-  private markTestsAsStarted(run: TestRun, item: TestItem): void {
+  private markTestsAsStarted(run: TestRun, item: TestItem, excludes?: readonly TestItem[]): void {
+    if (excludes?.includes(item)) return;
     run.started(item);
-    item.children.forEach((child) => {
-      this.markTestsAsStarted(run, child);
-    });
+    item.children.forEach(child => this.markTestsAsStarted(run, child, excludes));
   }
 
-  generateRunnerArgs(item: TestItem, includes: readonly TestItem[], excludes: readonly TestItem[]): string[] {
-    if (includes) {
-      if (includes.includes(item)) {
-        // Check if this is an individual test case (has line number) or a file/folder
-        if (item.range && item.children.size === 0) {
-          // Individual test case - append line number for Crystal spec
-          const lineNumber = item.range.start.line + 1; // Convert 0-based to 1-based
-          return [`${item.uri.fsPath}:${lineNumber}`]
-        } else {
-          // File or folder - run all tests in it
-          return [item.uri.fsPath]
-        }
-      } else {
-        let foundChildren = []
-        item.children.forEach((child) => {
-          foundChildren = foundChildren.concat(this.generateRunnerArgs(child, includes, excludes))
-        })
-        return foundChildren
-      }
-    } else if (excludes.length > 0) {
-      if (excludes.includes(item)) {
-        return []
-      } else {
-        let foundChildren = []
-        item.children.forEach((child) => {
-          foundChildren = foundChildren.concat(this.generateRunnerArgs(child, includes, excludes))
-        })
-        return foundChildren
-      }
-    } else {
-      // Default: run all tests
-      if (item.range && item.children.size === 0) {
-        // Individual test case
-        const lineNumber = item.range.start.line + 1;
-        return [`${item.uri.fsPath}:${lineNumber}`]
-      } else {
-        return [item.uri.fsPath]
+  generateRunnerArgs(item: TestItem, includes?: readonly TestItem[], excludes: readonly TestItem[] = []): string[] {
+    if (excludes.includes(item)) return [];
+
+    const selected = !includes || includes.includes(item);
+    const file = item.uri.fsPath;
+    if (selected) {
+      if (item.range) return [`${file}:${item.range.start.line + 1}`];
+      // Use the compact file or directory argument unless it would also
+      // cause Crystal to run one of the excluded examples.
+      if (!excludes.some(ex => ex.uri.fsPath === file || ex.uri.fsPath.startsWith(file + path.sep))) {
+        return [file];
       }
     }
+
+    const args: string[] = [];
+    item.children.forEach(child => {
+      args.push(...this.generateRunnerArgs(child, selected ? undefined : includes, excludes));
+    });
+    return args;
   }
 
   private deleteWorkspaceChildren(workspace: WorkspaceFolder) {
     this.controller.items.forEach((child) => {
-      if (child.uri.fsPath.startsWith(workspace.uri.fsPath)) {
-        this.deleteTestItem(child.uri.fsPath)
+      if (child.uri.fsPath.startsWith(workspace.uri.fsPath + path.sep)) {
+        this.controller.items.delete(child.id)
       }
     })
   }
@@ -291,79 +223,30 @@ export class CrystalTestingProvider {
     return foundChild
   }
 
-  convertJunitTestcases(testsuite: TestSuite): Promise<void> {
-    return new Promise((resolve, reject) => {
-      try {
-        if (testsuite.tests === 0) {
-          crystalOutputChannel.appendLine(`[Spec] Error: No testcases in testsuite ${JSON.stringify(testsuite)}`)
-          return
-        }
-
-        testsuite.testcase.forEach((testcase: TestCase) => {
-          const item = this.controller.createTestItem(
-            testcase.file + " " + testcase.name,
-            testcase.name,
-            Uri.file(testcase.file)
-          )
-
-          if (testcase.hasOwnProperty('line')) {
-            item.range = new Range(
-              new Position(testcase.line - 1, 0),
-              new Position(testcase.line - 1, 0)
-            );
-          }
-
-          let fullPath = getWorkspaceFolder(Uri.file(testcase.file)).uri.fsPath +
-            path.sep + 'spec';
-          let parent: TestItem | null = null
-
-          // split the testcase.file and iterate over every folder in workspace
-          testcase.file.replace(fullPath, "").split(path.sep).filter((folder => folder !== "")).forEach((node: string) => {
-            // build full path of folder
-            fullPath += path.sep + node
-
-            // check if folder exists in test controller
-            const exists = this.controller.items.get(fullPath)
-            if (exists) {
-              // if it does, get it
-              parent = exists
-            } else if (parent) {
-              let childMatch = null
-              parent.children.forEach((child) => {
-                if (childMatch === null && child.id === fullPath) {
-                  childMatch = child
-                }
-              })
-
-              if (childMatch !== null) {
-                parent = childMatch
-              } else {
-                // if it doesn't and has a parent, create an item and make it a child of the parent
-                let child = this.controller.createTestItem(fullPath, node, Uri.file(fullPath))
-                parent.children.add(child)
-                parent = child
-              }
-            } else {
-              // if don't already have a parent, use controller.items
-              let child = this.controller.createTestItem(fullPath, node, Uri.file(fullPath))
-              this.controller.items.add(child)
-              parent = child
-            }
-          })
-
-          // add testcases to last parent
-          parent.children.add(item)
-        })
-        resolve()
-
-      } catch (err) {
-        crystalOutputChannel.appendLine(`[Spec] Error: ${err.message}`)
-        reject(err);
+  convertJunitTestcases(testsuite: TestSuite): void {
+    testsuite.testcase?.forEach((testcase: TestCase) => {
+      const uri = Uri.file(testcase.file);
+      const item = this.controller.createTestItem(testId(testcase), testcase.name, uri);
+      if (testcase.line) {
+        const start = new Position(testcase.line - 1, 0);
+        item.range = new Range(start, start);
       }
-    })
+
+      let dir = path.join(getWorkspaceFolder(uri).uri.fsPath, 'spec');
+      let items = this.controller.items;
+      for (const node of path.relative(dir, uri.fsPath).split(path.sep)) {
+        dir = path.join(dir, node);
+        let parent = items.get(dir);
+        if (!parent) {
+          parent = this.controller.createTestItem(dir, node, Uri.file(dir));
+          items.add(parent);
+        }
+        items = parent.children;
+      }
+      items.add(item);
+    });
   }
 }
-
 
 export type TestSuite = junit2json.TestSuite & {
   tests?: number;
@@ -401,7 +284,7 @@ export async function spawnSpecTool(
   // execute crystal spec
   var cmd = `${shellEscape(compiler)} spec --junit_output ${shellEscape(tempFile)} --no-color ${config.get<string>("flags")} ${config.get<string>("spec-tags")}`;
   // Only valid for Crystal >= 1.11
-  if (dry_run && compiler_version.minor > 10) {
+  if (dry_run && (compiler_version.major > 1 || compiler_version.minor > 10)) {
     cmd += ` --dry-run`
   }
   if (paths) {
@@ -411,7 +294,7 @@ export async function spawnSpecTool(
 
   await execAsync(cmd, space.uri.fsPath, `crystal-${path.basename(space.uri.fsPath)}-specs`).catch((err) => {
     if (err.stderr) {
-      findProblems(err.stderr, space.uri)
+      findProblems(err.stderr, space.uri, space.uri.fsPath)
     } else if (err.message) {
       crystalOutputChannel.appendLine(`[Spec] Error: ${err.message}`)
     } else {
@@ -419,45 +302,14 @@ export async function spawnSpecTool(
     }
   });
 
-  return readSpecResults(tempFile).then(async (results) => {
-    return parseJunit(results);
-  }).catch((err) => {
-    if (err.message) {
-      crystalOutputChannel.appendLine(`[Spec] Error: ${err.message}`)
-    } else {
-      crystalOutputChannel.appendLine(`[Spec] Error: ${JSON.stringify(err)}`)
-    }
-  });
-}
-
-function readSpecResults(file: string): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    try {
-      if (!existsSync(file)) {
-        reject(new Error("Test results file doesn't exist"));
-        return;
-      }
-
-      readFile(file, (error, data) => {
-        if (error) {
-          reject(new Error("Error reading test results file: " + error.message));
-        } else {
-          resolve(data);
-        }
-      })
-    } catch (err) {
-      reject(err);
-    }
-  })
-}
-
-function parseJunit(rawXml: Buffer): Promise<junit2json.TestSuite> {
-  return new Promise(async (resolve, reject) => {
-    try {
-      const output = await junit2json.parse(rawXml);
-      resolve(output as TestSuite);
-    } catch (err) {
-      reject(err)
-    }
-  })
+  try {
+    const suite = await junit2json.parse(await fs.readFile(tempFile)) as TestSuite;
+    // A valid report means compilation succeeded, even when examples failed.
+    clearProblems(space.uri.fsPath);
+    return suite;
+  } catch (err) {
+    crystalOutputChannel.appendLine(`[Spec] Error: ${err.message}`);
+  } finally {
+    await fs.rm(tempFile, { force: true });
+  }
 }
